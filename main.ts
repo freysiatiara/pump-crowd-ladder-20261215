@@ -57,6 +57,17 @@ const P = {
 const SOL = 1_000_000_000;
 const MIN_BUY = 10_000_000n; // 0.01 SOL: the round-trip guardrail unit
 
+// Defensive validity guard: replay fields arrive as strings/BigInts and are
+// converted to floats for sizing. A single non-finite or non-positive value
+// (NaN quote, zero/negative virtual reserves, infinite equity) would poison
+// flow sums, scores, and order sizes for the rest of the run, and a floored
+// sub-unit chunk would emit a zero-amount order that burns a slot and fee.
+// Every conversion that feeds an order is therefore checked here first;
+// valid data passes through unchanged, so strategy behaviour is identical.
+function posFinite(x: number): boolean {
+  return Number.isFinite(x) && x > 0;
+}
+
 interface Trade {
   slot: number;
   user: string;
@@ -93,8 +104,14 @@ function flow(info: MintInfo, slot: number) {
   const buyers = new Set<string>();
   for (const t of info.trades) {
     if (t.slot < slot - P.window) continue;
-    if (pOld === 0) pOld = t.price;
-    if (t.price > pPeak) pPeak = t.price;
+    // Defence in depth: trades are sanitised on ingest, but never let a
+    // non-finite price/quote (e.g. from a future ingest path) poison the
+    // momentum/dip ratios or the buy/sell volume sums used for entries.
+    if (posFinite(t.price)) {
+      if (pOld === 0) pOld = t.price;
+      if (t.price > pPeak) pPeak = t.price;
+    }
+    if (!Number.isFinite(t.quote) || t.quote < 0) continue;
     if (t.buy) {
       bv += t.quote;
       buyers.add(t.user);
@@ -120,12 +137,19 @@ await runBot({
       if (e.event === 'CreateEvent') info.created = e.slot;
       if (e.event === 'TradeEvent') {
         const vt = Number(e.virtual_token_reserves);
+        const vq = Number(e.virtual_quote_reserves);
+        const quote = Number(e.quote_amount);
+        // Skip malformed trades instead of letting NaN/negative volume poison
+        // the flow sums; an invalid curve yields price 0 (ignored by flow
+        // peak/old-price logic) rather than a negative or infinite price.
+        if (!Number.isFinite(quote) || quote < 0) continue;
+        const rawPrice = posFinite(vt) && posFinite(vq) ? vq / vt : 0;
         info.trades.push({
           slot: e.slot,
           user: e.user,
           buy: e.is_buy,
-          quote: Number(e.quote_amount),
-          price: vt > 0 ? Number(e.virtual_quote_reserves) / vt : 0,
+          quote,
+          price: posFinite(rawPrice) ? rawPrice : 0,
         });
         while (info.trades.length && info.trades[0].slot < slot - 1500) info.trades.shift();
       }
@@ -142,14 +166,20 @@ await runBot({
 
     const priceOf = (mint: string): number => {
       const c = state.curves.get(mint);
-      if (!c || c.virtual_token_reserves === 0n) return 0;
-      return Number(c.virtual_quote_reserves) / Number(c.virtual_token_reserves);
+      if (!c) return 0;
+      const vt = Number(c.virtual_token_reserves);
+      const vq = Number(c.virtual_quote_reserves);
+      if (!posFinite(vt) || !posFinite(vq)) return 0;
+      const price = vq / vt;
+      return posFinite(price) ? price : 0;
     };
     let equity = Number(state.cash);
     for (const [mint, hold] of state.positions) {
-      equity += Number(hold.token_amount) * priceOf(mint) * 0.9875;
+      const tokens = Number(hold.token_amount);
+      if (Number.isFinite(tokens) && tokens >= 0) equity += tokens * priceOf(mint) * 0.9875;
     }
-    if (equity <= 0) equity = Number(state.cash);
+    if (!posFinite(equity)) equity = Number(state.cash);
+    if (!Number.isFinite(equity) || equity < 0) equity = 0;
 
     const orders: (BuyInput | SellInput)[] = [];
     const maxOrders = state.hello.caps.max_orders_per_batch;
@@ -169,13 +199,20 @@ await runBot({
       if (!touched.has(mint) && slot - m.firstSlot < 2000 && m.sellTarget <= 0) continue;
       const tokens = Number(hold.token_amount);
       const cost = Number(hold.cost_lamports);
-      const mark = tokens * priceOf(mint) * 0.9875;
-      const mult = cost > 0 ? mark / cost : 0;
+      // A malformed holding (non-finite/negative tokens or cost) must not
+      // produce a NaN multiple that silently disables every exit below or
+      // corrupts the trailing-stop peak; skip it this batch instead.
+      if (!Number.isFinite(tokens) || tokens < 0 || !Number.isFinite(cost) || cost < 0) continue;
+      const markRaw = tokens * priceOf(mint) * 0.9875;
+      const mark = Number.isFinite(markRaw) && markRaw >= 0 ? markRaw : 0;
+      const multRaw = cost > 0 ? mark / cost : 0;
+      const mult = Number.isFinite(multRaw) && multRaw >= 0 ? multRaw : 0;
       if (mult > m.peak) m.peak = mult;
       const info = mints.get(mint);
       const fl = info ? flow(info, slot) : { bv: 0, sv: 0, buyers: 0, pOld: 0, pPeak: 0 };
       const age = slot - m.firstSlot;
-      const real = Number(curve.real_quote_reserves) / SOL;
+      const realRaw = Number(curve.real_quote_reserves) / SOL;
+      const real = Number.isFinite(realRaw) && realRaw >= 0 ? realRaw : 0;
 
       let sellFrac = 0;
       const fillerAt = fillerSellAt.get(mint);
@@ -204,13 +241,17 @@ await runBot({
             chunk = Math.min(chunk, tCap);
           }
           chunk = Math.min(chunk, tokens);
-          if (chunk > 0) {
+          // Only emit (and only draw down sellTarget) for a chunk that floors
+          // to at least one token unit; a sub-unit or non-finite chunk would
+          // otherwise send a zero-amount sell and lose the ladder remainder.
+          const chunkUnits = posFinite(chunk) ? Math.floor(chunk) : 0;
+          if (chunkUnits >= 1) {
             m.sellTarget -= chunk;
             m.lastSell = slot;
             orders.push({
               side: 'sell',
               mint,
-              token_amount: BigInt(Math.floor(chunk)),
+              token_amount: BigInt(chunkUnits),
               max_slippage_bps: P.slipBps,
             });
             free -= tx;
@@ -234,7 +275,7 @@ await runBot({
       ) {
         const cap = state.maxBuyLamports(mint);
         const want = Math.min(equity * P.addFrac, equity * P.expCap - mark, Number(cap), Number(free) * 0.98);
-        if (want >= Number(MIN_BUY)) {
+        if (posFinite(want) && want >= Number(MIN_BUY)) {
           orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(want)), max_slippage_bps: P.slipBps });
           free -= BigInt(Math.floor(want)) + tx;
           m.adds += 1;
@@ -264,9 +305,11 @@ await runBot({
         if (fl.buyers < P.buyersMin) continue;
         if (fl.bv < fl.sv * P.flowK) continue;
         const price = priceOf(mint);
+        if (!posFinite(price) || !posFinite(real)) continue;
         if (fl.pOld > 0 && price / fl.pOld < P.momLo) continue;
         if (fl.pPeak > 0 && (price / fl.pPeak < P.dipLo || price / fl.pPeak > P.dipHi)) continue;
         const score = fl.buyers * Math.log1p(fl.bv / SOL) * Math.sqrt(real);
+        if (!posFinite(score)) continue;
         cand.push({ score, mint });
       }
       cand.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
@@ -274,7 +317,7 @@ await runBot({
         if (committed >= maxPos || orders.length >= maxOrders) break;
         const cap = state.maxBuyLamports(mint);
         const want = Math.min(equity * P.initFrac, Number(cap), Number(free) * 0.98);
-        if (want < Number(MIN_BUY)) continue;
+        if (!posFinite(want) || want < Number(MIN_BUY)) continue;
         orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(want)), max_slippage_bps: P.slipBps });
         free -= BigInt(Math.floor(want)) + tx;
         committed += 1;
@@ -292,6 +335,7 @@ await runBot({
         if (state.positions.has(mint) || roundTripped.has(mint) || fillerSellAt.has(mint)) continue;
         const curve = state.curves.get(mint);
         if (!curve || curve.complete) continue;
+        if (!posFinite(priceOf(mint))) continue;
         if (Number(curve.real_quote_reserves) < 3 * SOL) continue;
         let pendingAny = false;
         for (const p of state.pending.values()) if (p.order.mint === mint) pendingAny = true;
